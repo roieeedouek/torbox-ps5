@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define APP_VERSION "1.2.0"
+#define APP_VERSION "1.2.1"
 #define APP_TITLE_ID "PPSA97630"
 #define APP_REPO "roieeedouek/torbox-ps5" // GitHub repository whose releases the update check reads
 #define APP_PORT 8089
