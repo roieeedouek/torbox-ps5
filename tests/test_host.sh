@@ -488,6 +488,21 @@ check "USB sequential download finishes with reject_gaps + write delay" wait_job
 check "usb-seq.bin content" verify "$work/dl/usb/usb-seq.bin" $((32 * 1048576))
 check "USB sequential telemetry logged" bash -c "curl -s $base/api/log | grep -q 'usb=seq'"
 
+# Same with small chunks: many chunks through the 8-slot window, the chunk at the cursor drained while it fills.
+kill "$app_pid"; wait "$app_pid" 2>/dev/null || true
+start_app env TORBOX_FORCE_USB_MODE=1 TORBOX_TEST_REJECT_GAPS=1 TORBOX_TEST_WRITE_DELAY_MS=5 TORBOX_TEST_USB_CHUNK_KIB=512
+post settings -d connections=8 > /dev/null
+post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/$((32 * 1048576 + 12345))?rate=4000000" \
+    --data-urlencode "folder=$work/dl/usb2" -d name=usb-window.bin > /dev/null
+check "USB window (512 KiB chunks) finishes with reject_gaps + write delay" wait_jobs 90
+check "usb-window.bin content" verify "$work/dl/usb2/usb-window.bin" $((32 * 1048576 + 12345))
+check "USB chunk size logged" bash -c "curl -s $base/api/log | grep -q 'usb=seq chunk=512KiB'"
+# Every answer cut after 300000 bytes: each chunk is finished by a second request while its head is already written.
+post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/$((8 * 1048576 + 777))?drop=300000" \
+    --data-urlencode "folder=$work/dl/usb2" -d name=usb-drops.bin > /dev/null
+check "USB window survives cut answers" wait_jobs 90
+check "usb-drops.bin content" verify "$work/dl/usb2/usb-drops.bin" $((8 * 1048576 + 777))
+
 check "logout removes key" bash -c "curl -s -H 'X-TorBox-PS5: 1' -X POST $base/api/logout | grep -q ok && test ! -e $work/app/torbox-key.txt"
 check "list after logout refused" bash -c "curl -s '$base/api/list?kind=torrents' | grep -q 'not logged in'"
 check "key not in log" bash -c "! grep -rq test-key-0000 $work/app/log.txt $work/app.log"

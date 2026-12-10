@@ -32,8 +32,13 @@ static const char *state_names[] = {"queued", "starting", "downloading", "done",
 #define MULTI_MIN (8ll * 1024 * 1024)    // smaller files use one connection
 #define CHUNK_CAP (512ll * 1024 * 1024)  // large range ceiling cuts CDN req/min 32x while claim_seg() still tail-splits
 #define SPLIT_MIN (2ll * 1024 * 1024)    // min remaining bytes in a segment before an idle slot splits it
-#define USB_CHUNK (1024 * 1024)          // 1 MiB sliding-window chunk on /mnt/usb* (exFAT)
-#define USB_WIN_SLOTS 8                  // at most 8 MiB of in-flight USB window buffers
+// USB drives (/mnt/usbN, /mnt/extN, usually exFAT) are written strictly in order, so each connection keeps its whole
+// chunk in memory until the chunks before it are written, and each chunk is one HTTP range request. At 1 MiB chunks
+// (~20 requests a second at 20 MB/s) TorBox's CDN stopped answering the console's address after ~300 requests, for
+// hours. 128 MiB chunks make that about one request every 1.2 s at 110 MB/s; 8 slots hold at most 1 GiB, the same
+// read-ahead budget Stream Install uses.
+#define USB_CHUNK (128 * 1024 * 1024)
+#define USB_WIN_SLOTS 8
 
 typedef struct job {
     int id, state;
@@ -235,7 +240,8 @@ typedef struct slot {
     int64_t block_off;
     size_t block_used;
 
-    // USB sequential mode: 1 MiB chunk buffer drained into writer in ascending offset order
+    // USB sequential mode: chunk buffer (x->usb_chunk bytes) drained into writer in ascending offset order; the
+    // chunk at the cursor is drained while it fills
     char *win_buf;
     int64_t chunk_start, chunk_end;
     size_t win_used, win_drained;
@@ -277,6 +283,7 @@ struct xfer {
 
     // USB sliding window cursors
     int64_t usb_cursor, usb_next_issue;
+    size_t usb_chunk; // USB_CHUNK (host tests may set TORBOX_TEST_USB_CHUNK_KIB)
 
     // Diagnostics & stall watchdog
     net_sock_info sock_info;
@@ -572,7 +579,7 @@ static size_t slot_on_data(char *p, size_t sz, size_t n, void *ud) {
     }
 
     if (x->usb_mode) {
-        if (sl->win_used + keep > USB_CHUNK) keep = USB_CHUNK - sl->win_used;
+        if (sl->win_used + keep > x->usb_chunk) keep = x->usb_chunk - sl->win_used;
         if (keep > 0) {
             memcpy(sl->win_buf + sl->win_used, p, keep);
             sl->win_used += keep;
@@ -1142,6 +1149,7 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
                 x->segs[0].pos = x->segs[0].seen = 0;
             }
             x->usb_cursor = x->usb_next_issue = x->segs[0].pos;
+            x->usb_chunk = (size_t)test_env_int("TORBOX_TEST_USB_CHUNK_KIB", USB_CHUNK / 1024) * 1024;
             if (conns > USB_WIN_SLOTS) conns = USB_WIN_SLOTS;
         }
     }
@@ -1181,7 +1189,7 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
             break;
         }
         if (x->usb_mode) {
-            x->slots[i].win_buf = malloc(USB_CHUNK);
+            x->slots[i].win_buf = malloc(x->usb_chunk);
             if (!x->slots[i].win_buf) {
                 curl_easy_cleanup(x->slots[i].h);
                 x->nslots = i;
@@ -1229,9 +1237,12 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
     snprintf(j->cdn, sizeof j->cdn, "%s", x->cdn);
     pthread_mutex_unlock(&g_lock);
 
+    char usb_note[64] = "";
+    if (x->usb_mode)
+        snprintf(usb_note, sizeof usb_note, " usb=seq chunk=%zuKiB slots=%d", x->usb_chunk / 1024, x->nslots);
     plat_log("job %d: transfer %lld bytes conns=%d rcvbuf=%dKiB http=%s host=%s%s", j->id, (long long)total,
              x->max_conns, x->rcvbuf / 1024, x->http_ver[0] ? x->http_ver : "?",
-             x->cdn[0] ? x->cdn : "-", x->usb_mode ? " usb=seq" : "");
+             x->cdn[0] ? x->cdn : "-", usb_note);
 
     int64_t multi_busy_us = 0;
 
@@ -1246,14 +1257,25 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
 
         if (j->stop || g_quit || x->failed || writer_disk_error(x->w)) break;
 
-        // 1. Drain completed USB chunks strictly in ascending offset order
+        // 1. Drain USB chunks strictly in ascending offset order. The chunk at the cursor is drained while it fills
+        //    (large chunks would otherwise reach the disk in bursts); a slot is freed once its whole chunk has been
+        //    received and handed to the writer.
         if (x->usb_mode) {
             int progressed = 1;
             while (progressed) {
                 progressed = 0;
                 for (int i = 0; i < x->nslots; i++) {
                     slot *sl = &x->slots[i];
-                    if (!sl->usb_assigned || !sl->usb_ready || sl->chunk_start != x->usb_cursor) continue;
+                    if (!sl->usb_assigned) continue;
+                    if (sl->usb_ready && sl->win_drained == sl->win_used) {
+                        sl->usb_ready = 0;
+                        sl->usb_assigned = 0;
+                        progressed = 1;
+                        continue;
+                    }
+                    if (sl->win_drained >= sl->win_used ||
+                        sl->chunk_start + (int64_t)sl->win_drained != x->usb_cursor)
+                        continue;
                     while (sl->win_drained < sl->win_used) {
                         wblock *b = writer_take(x->w);
                         if (!b) break;
@@ -1265,12 +1287,7 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
                         x->usb_cursor += (int64_t)take;
                         x->segs[0].seen = x->usb_cursor;
                     }
-                    if (sl->win_drained == sl->win_used) {
-                        sl->usb_ready = 0;
-                        sl->usb_assigned = 0;
-                        progressed = 1;
-                    }
-                    break;
+                    if (sl->win_drained == sl->win_used) progressed = 1; // may free this slot or reach the next chunk
                 }
             }
         }
@@ -1357,9 +1374,10 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
                         else { x->failed = 1; break; }
                         continue;
                     }
-                    if (x->usb_next_issue < total && x->usb_next_issue - x->usb_cursor < (int64_t)x->nslots * USB_CHUNK) {
+                    if (x->usb_next_issue < total &&
+                        x->usb_next_issue - x->usb_cursor < (int64_t)x->nslots * (int64_t)x->usb_chunk) {
                         int64_t start = x->usb_next_issue;
-                        int64_t end = start + USB_CHUNK - 1;
+                        int64_t end = start + (int64_t)x->usb_chunk - 1;
                         if (end >= total) end = total - 1;
                         x->usb_next_issue = end + 1;
                         sl->usb_assigned = 1;
@@ -1647,7 +1665,9 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
             progressed = 0;
             for (int i = 0; i < x->nslots; i++) {
                 slot *sl = &x->slots[i];
-                if (!sl->usb_assigned || !sl->usb_ready || sl->chunk_start != x->usb_cursor) continue;
+                if (!sl->usb_assigned || !sl->usb_ready ||
+                    sl->chunk_start + (int64_t)sl->win_drained != x->usb_cursor)
+                    continue;
                 while (sl->win_drained < sl->win_used) {
                     wblock *b = writer_take(x->w);
                     if (!b) {
