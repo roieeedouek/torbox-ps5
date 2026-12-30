@@ -245,7 +245,9 @@ The server also logs to klog (port 3232). *Logs* on the page (or `GET /api/log`)
 
 Needs this checkout next to the PS5 toolchains in `../deps` (used in place, not copied):
 
-- `deps/ps5-sdk-full`: payload SDK with libcurl 8 + OpenSSL 3 (for the server payload),
+- `deps/ps5-sdk-full`: payload SDK with libcurl 8 + OpenSSL 3 (for the server payload). On a firmware the SDK
+  doesn't know, the payload quits before `main()` without a message. SDK v0.50 goes up to 14.22; 14.23 to
+  14.42 need the SDK built from its sources at `dfcd88c` or newer,
 - `deps/ps5-vulkan` (native tool, app_crt, link recipe, libc.prx) and
   `deps/ps5-vulkan-template/.deps/native/ps5-payload-sdk` (for the title),
 - LLD 22 through `LLVM_CONFIG` (defaults to `../source-recomp/build/ps5-toolchain/llvm-config` when present),

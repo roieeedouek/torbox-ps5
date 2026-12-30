@@ -56,6 +56,9 @@ build_host() {
 build_payload() {
     gen_assets
     local hb=${PS5_HOMEBREW:-$sdk/target/user/homebrew}
+    # The SDK's start-up code only knows the firmwares in its table; on others the payload quits before main().
+    python3 -I -c 'import sys; sys.exit(b"\0\0\x42\x14" not in open(sys.argv[1], "rb").read())' "$sdk/target/lib/crt1.o" ||
+        echo "warning: the payload won't start on firmware 14.42: $sdk needs ps5-payload-dev/sdk dfcd88c or newer" >&2
     local ppath=$PATH # macOS: the SDK's clang wrapper needs Homebrew's LLVM 18 on PATH
     for llvm in /opt/homebrew/opt/llvm@18/bin /usr/local/opt/llvm@18/bin; do
         if [[ -d $llvm ]]; then ppath="$llvm:$ppath"; break; fi
